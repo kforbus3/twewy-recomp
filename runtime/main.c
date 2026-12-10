@@ -1,0 +1,220 @@
+// TWEWY Recomp entry: load modules, set up the kernel, run nn::init::Start on the main thread.
+#include <SDL3/SDL.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gamelib.h"
+#include "paths.h"
+#include "launcher_cli.h"
+#include <signal.h>
+#include "settings.h"
+#include "hle.h"
+#include "kernel.h"
+
+const char *g_romfs_dir;
+
+// rtld normally passes these to nn::init::Start: run every module's init/fini arrays.
+static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
+    for (uint64_t i = 0; i < size / 8; i++) {
+        uint64_t fn = ((uint64_t *)arr)[i];
+        if (fn) guest_call(c, fn);
+    }
+}
+
+// nn::init::Start calls x2 right after nnosInitialize and x3 after nninitStartup, just before
+// nnMain: SDK constructors run early, the game's run once nninitStartup has set up its heap.
+// rtld runs a module's DT_INIT, which registers it (and its TLS template) with musl via
+// __nnmusl_init_dso and then runs its init_array; fall back to the array if there is no DT_INIT.
+static void module_init(Cpu *c, Module *m) {
+    LOG("init %s (DT_INIT %llx, %llu init_array entries)\n", m->name, m->init, m->init_array_sz / 8);
+    if (m->init) guest_call(c, m->init);
+    else run_array(c, m->init_array, m->init_array_sz);
+}
+
+// Every module but main, last loaded first (the SDK before any subsdk linking against it)
+static void rtld_init_sdk(Cpu *c) {
+    for (int i = g_nmodules - 1; i > 0; i--) module_init(c, &g_modules[i]);
+}
+static void rtld_init_main(Cpu *c) { module_init(c, &g_modules[0]); }
+static void rtld_fini(Cpu *c) { (void)c; }  // after nnMain returns: the process ends (finalizers not run)
+
+// Claim the guest address range before anything else can map there. The host allocator places
+// regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
+// Android: the app's process is forked from the zygote with its libraries already mapped, and can't re-exec - the
+// range is claimed as this library loads, and a collision is reported by main (what holds the range: the log).
+static bool g_guest_reserved __attribute__((unused));  // (read on Android only)
+__attribute__((constructor(101))) static void reserve_guest_space(void) {
+    if (plat_reserve_guest(GUEST_LO, GUEST_HI)) { g_guest_reserved = true; plat_guest_shared(HEAP_BASE, HEAP_BASE + HEAP_MAX); return; }
+    const char *tries = getenv("LARECOMP_REEXEC");
+    int n = tries ? atoi(tries) : 0;
+    if (n >= 20) {
+        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_LO, GUEST_HI);
+        exit(1);
+    }
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", n + 1);
+    setenv("LARECOMP_REEXEC", buf, 1);
+    plat_exec(NULL);
+    perror("re-exec");
+    exit(1);
+}
+
+// ------------------------------------------------------------------ boot / in-place reboot
+// Restarting the game (the menu's Quit -> Restart) reboots it inside this process: the window, GPU device, settings
+// and shader caches stay. rt_request_reboot (menu, any thread) makes ui_run return on the
+// main thread, which then: stops every guest thread (kernel_stop_threads: each unwinds at its next svc / HLE call /
+// wait), resets the renderer (textures, address-keyed caches) and all per-boot host state (RT_ON_RESET hooks:
+// services, HLE features, seed data, audio), empties the kernel, wipes guest memory, and boots again.
+static _Atomic int g_reboot;
+void rt_request_reboot(int kind) {
+    LOG("[reboot] requested\n");
+    g_reboot = kind;
+}
+int rt_reboot_requested(void) { return g_reboot; }
+
+// LARECOMP_REBOOT_AT=<frame>[,...] (test): at that presented frame, boot the game again in place. Frames count on
+// across reboots. Called by
+// the presenter every frame.
+void reboot_test_frame(uint64_t frame) {
+    static const char *next;
+    static int init;
+    if (!init) { init = 1; next = getenv("LARECOMP_REBOOT_AT"); }
+    long at;
+    char what[128];
+    if (!next || !*next || sscanf(next, "%ld:%127[^,]", &at, what) != 2 || (long)frame < at) return;
+    next = strchr(next, ',');
+    if (next) next++;
+    (void)what;
+    rt_request_reboot(RT_REBOOT_GAME);
+}
+
+extern const ResetFn __start_resets[], __stop_resets[];  // (ELF: defined by the linker)
+
+void backend_reset(void);             // renderer: GPU idle, game textures and address-keyed caches dropped
+void backend_guest_memory_reset(void);  // renderer: guest memory was replaced (re-wrap the heap)
+void backend_clear_window(void);      // a black frame while the game is down
+
+static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
+    SDL_Event e;
+    while (SDL_PollEvent(&e))
+        if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }
+}
+
+static void teardown(void) {
+    uint64_t t0 = plat_now_ns();
+    kernel_stop_threads(reboot_idle);
+    backend_clear_window();
+    backend_reset();
+    const ResetFn *start = __start_resets, *stop = __stop_resets;
+    __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
+    int n = 0;
+    for (const ResetFn *p = start; p < stop; p++)
+        if (*p) { (*p)(); n++; }
+    kernel_reset();
+    if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
+    plat_guest_shared(HEAP_BASE, HEAP_BASE + HEAP_MAX);  // (the heap as dma-bufs again: platform.h)
+    backend_guest_memory_reset();
+    g_nmodules = 0;
+    g_reboot = RT_REBOOT_NONE;
+    LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
+}
+
+static void boot(const char *root) {
+    char exefs[1024], romfs[1024], npdm_path[1024];
+    snprintf(exefs, sizeof exefs, "%s/exefs", root);
+    snprintf(romfs, sizeof romfs, "%s/romfs", root);
+    snprintf(npdm_path, sizeof npdm_path, "%s/main.npdm", exefs);
+    if (!g_romfs_dir) g_romfs_dir = strdup(romfs);
+
+    char why[512];
+    if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
+    loader_load(exefs);
+    { extern void settings_load(void); settings_load(); }
+    kernel_init();
+    dispatch_init();
+    { extern void game_hooks_init(void); game_hooks_init(); }
+
+    uint32_t stack_size = 0x100000;
+    int prio = 44;
+    FILE *f = fopen(npdm_path, "rb");
+    if (f) {
+        uint8_t meta[0x80];
+        if (fread(meta, 1, sizeof meta, f) == sizeof meta && !memcmp(meta, "META", 4)) {
+            prio = meta[0xE];
+            stack_size = *(uint32_t *)(meta + 0x1C);
+        }
+        fclose(f);
+    }
+    LOG("main thread: prio %d, stack 0x%x\n", prio, stack_size);
+
+    // SDK 12 nn::init::Start(thread_handle, args_region, init_sdk, init_main, fini): the SDK modules' constructors
+    // run after nnosInitialize, main's just before nnMain, fini after nnMain returns. Older SDKs (TWEWY's among
+    // them) have Start(thread_handle, args_region, init_sdk, init_main): no fini (x4 unused).
+    uint64_t start = loader_find_symbol("_ZN2nn4init5StartEmmPFvvES2_S2_");
+    if (!start) start = loader_find_symbol("_ZN2nn4init5StartEmmPFvvES2_");
+    if (!start) FATAL("nn::init::Start not found\n");
+    uint64_t init_sdk = hle_register("<rtld_init_sdk>", rtld_init_sdk);
+    uint64_t init_main = hle_register("<rtld_init_main>", rtld_init_main);
+    uint64_t fini = hle_register("<rtld_fini>", rtld_fini);
+    KThread *t = kernel_create_main_thread(start, stack_size, prio);
+    kernel_run_main(t, t->handle, 0, init_sdk, init_main, fini);
+}
+
+void rt_log(const char *fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n < (int)sizeof buf) { fwrite(buf, 1, (size_t)n, stderr); return; }
+    char *big = malloc((size_t)n + 1);  // (rare: a long line)
+    if (!big) return;
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    fwrite(big, 1, (size_t)n, stderr);
+    free(big);
+}
+
+int main(int argc, char **argv) {
+    PrimeLaunchOptions options;
+    int parsed = prime_cli_parse(argc, argv, &options);
+    if (parsed) return parsed;
+    if (options.help) { prime_cli_help(); return 0; }
+    if (options.data_root[0]) {
+        setenv("LARECOMP_DATA_ROOT", options.data_root, 1);
+    }
+    // A write to a socket or pipe whose other end has closed fails with EPIPE rather than ending the process. Children
+    // get SIGPIPE's default back (runtime/platform/posix.c plat_spawn).
+    signal(SIGPIPE, SIG_IGN);
+    plat_init();
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    const char *root = "extracted";  // (in the data root)
+    if (options.root[0]) root = options.root;
+    extern bool g_cli_preload_shaders;
+    g_cli_preload_shaders = options.preload;
+    extern const char *rt_version(void);  // runtime/ui/launcher.mm
+    const char *os = "Linux";
+#if defined(__aarch64__)
+    const char *arch = "arm64";
+#else
+    const char *arch = "x86-64";
+#endif
+    LOG("[version] TWEWY Recomp %s (%s, %s)\n", rt_version(), os, arch);
+    rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    {
+        char romfs[1024];
+        snprintf(romfs, sizeof romfs, "%s/romfs", root);
+        g_romfs_dir = strdup(romfs);
+    }
+    extern void launcher_run(const char *root);  // runtime/ui/launcher.mm: the game files checked (else it ends here)
+    launcher_run(root);
+    for (;;) {  // (a reboot request: the game boots again)
+        boot(root);
+        ui_run();  // window and input on the main thread; returns when a reboot is requested
+        teardown();
+    }
+}

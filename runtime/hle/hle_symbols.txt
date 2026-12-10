@@ -1,0 +1,10 @@
+# sdk functions whose bodies call a host implementation (tools/gen.py --hle; runtime/sjlj.c)
+longjmp
+_longjmp
+memcpy
+memmove
+memset
+bzero
+memcmp
+strlen
+strcmp

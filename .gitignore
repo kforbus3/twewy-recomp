@@ -1,0 +1,28 @@
+# your own game files and what's made from them (building from source puts them here)
+input/
+extracted/
+/extracted
+generated/
+generated-*/
+# the Switch's system fonts (users import their own; only the README ships)
+/fonts/*
+!/fonts/README.md
+# build output, caches, saves and settings
+build/
+/cache/
+save/
+/bros35.ini
+# tools and Python environments (machine-specific)
+tools/venv/
+venv/
+__pycache__/
+.DS_Store
+
+.venv/
+
+
+# the game packages this was set up from
+*.nsp
+
+# Il2CppDumper output made from your own game files (names and strings of the game's): never committed
+/dump/
