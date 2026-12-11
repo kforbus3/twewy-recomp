@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Beat's turn: Neku keeps the left stick and his pins while Beat is out; ZL sends Beat at the nearest foe he can hit and
+  the right stick steers him. The game took Neku's walk as orders for Beat too (any press or drag); now Beat follows
+  only the touches made for him.
+- Konishi's fight (Week 2, Day 7): Rhyme's pin is aimed at the glowing spot that marks her.
+- The final boss (Week 3, Day 7): its partner chances. When the camera pans up to the captured partners, A / B / X / Y
+  makes the glowing partner's touch (Shiki's tap, Beat's held press, Joshua's upward slash). A gamepad couldn't make
+  any of them, so every chance was missed and the dragon got a tenth of its HP back each time.
+
 ## v0.1.0 - first public source (unreleased)
 
 - *The World Ends with You -Final Remix-* v1.0.0 recompiled from the player's own game files; tested on Linux x86-64

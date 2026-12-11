@@ -1091,6 +1091,8 @@ typedef struct {
     float fb[16][4];
     bool ctarget;        // (the nearest foe a catching pin can take - Freeze, RockBind: PsychicUtility.IsCatchObject, flag
     float cx, cy, cb[4]; // 0x200 and catch priority @0x54 <= 4 - its spot / box)
+    bool rhyme;          // (Konishi's glowing spot, the Rhyme pin's round - her BOSS02_03 body's ground spot)
+    float rx, ry;
     bool obs;            // (the obstacle nearest Neku on screen - a car, a sign: BattleManager.ObstacleList @0x138 - its spot / box)
     float ox, oy, obx[4];
 } BattlePos;  // (p*: the partner's target)
@@ -1374,7 +1376,7 @@ static void lead_params(void) {
 static void battle_positions(Cpu *c, uint64_t bm) {
 #define GP(p) ((p) >= GUEST_LO && (p) < GUEST_HI && !((p) & 7))
     g_view_bm = bm;
-    g_bt.have = g_bt.target = g_bt.ptarget = g_bt.ctarget = false;
+    g_bt.have = g_bt.target = g_bt.ptarget = g_bt.ctarget = g_bt.rhyme = false;
     g_bt.nfb = 0;
     float cbest = 1e30f;
     {
@@ -1525,6 +1527,34 @@ static void battle_positions(Cpu *c, uint64_t bm) {
             if (!GP(e)) continue;
             const float *ep = (const float *)(uintptr_t)(e + 0xd4);
             float ex = (ep[0] - rc[0]) * kx, ey = (ep[1] - rc[1]) * ky;
+            {   // Konishi (Week 2 Day 7): her body in each round is an mm.BOSS02_0n (BattleMonster.mMonster @0x178). In the
+                // fourth (BOSS02_03) she moves under the ground - PARTNERIGNORE, nothing to aim at - and a glowing spot
+                // (mm.BOSS02.Badge in its light mode) follows her ScreenPosition, shown 3-4 s at a time: the Rhyme pin
+                // (LimeSummoning: a tap, TouchCommand 2 - Rhyme lands where it was) is aimed there.
+                uint64_t mo = *(uint64_t *)(uintptr_t)(e + 0x178);
+                uint64_t mk = GP(mo) ? *(uint64_t *)(uintptr_t)mo : 0;
+                uint64_t mn = GP(mk) ? *(uint64_t *)(uintptr_t)(mk + 0x10) : 0;
+                const char *mname = mn >= GUEST_LO && mn < GUEST_HI ? (const char *)(uintptr_t)mn : "";
+                if (!strncmp(mname, "BOSS02_0", 8) && mname[8] >= '0' && mname[8] <= '4' && !mname[9]) {
+                    int32_t *hp = (int32_t *)(uintptr_t)(e + 0x88), mx = *(int32_t *)(uintptr_t)(e + 0x8c);
+                    if (mname[8] == '3') g_bt.rhyme = true, g_bt.rx = ex, g_bt.ry = ey;
+                    static char lastm;
+                    if (lastm != mname[8]) {
+                        lastm = mname[8];
+                        LOG("[twewy] battle: Konishi's round %d (%s) - hp %d/%d, flag %#x, at %.0f,%.0f\n", mname[8] - '0' + 1, mname, *hp, mx,
+                            *(int32_t *)(uintptr_t)(e + 0x48), ex, ey);
+                    }
+                    // (test only) TWEWY_TEST_BOSS_HP=1: her HP kept just over each round's end (0.8, 0.3, 0.1 of it -
+                    // BOSS02_00..02_PHASE_END): the next hit ends the round; =2: just under it - the round's own
+                    // S_FuncMain reads her HP each frame and moves on (the third round's end otherwise needs her shadow:
+                    // she is PARTNERIGNORE there), so a test reaches the Rhyme pin's round in seconds
+                    static int th = -1;
+                    if (th < 0) th = getenv("TWEWY_TEST_BOSS_HP") ? atoi(getenv("TWEWY_TEST_BOSS_HP")) : 0;
+                    float end = mname[8] == '0' ? 0.8f : mname[8] == '1' ? 0.3f : mname[8] == '2' ? 0.1f : -1;
+                    float to = end + (th == 2 ? -0.01f : 0.01f);
+                    if (th > 0 && end > 0 && mx > 0 && mx < 10000000 && *hp > (int32_t)(mx * to)) *hp = (int32_t)(mx * to);
+                }
+            }
             {   // (debug) TWEWY_LOG_ENEMIES: each enemy's screen position, its class, every 120 frames
                 static int le = -1;
                 if (le < 0) le = getenv("TWEWY_LOG_ENEMIES") != NULL;
@@ -1721,7 +1751,11 @@ static const uint8_t g_psych_gesture[80] = {
     G_RUB, G_SLASH, G_SLASH_NEKU, G_PUSH, G_SLASH, G_SLASH, G_SLASH, G_SLASH, G_TAP, G_TAP,       // 70-79
 };
 static float target_x(void), target_y(void);
+static bool g_finger_for_beat;  // (set around Beat's own touches - beat_touch)
+static bool g_touch_beat;       // (the touch down now, or the last one, was Beat's: twewy_beat_touch lets him follow it)
+static bool g_press_partner;    // (the gesture running is the partner pin's - ZL's boot press, his too)
 static void finger(bool down, float x, float y) {
+    if (down && !g_finger_down) g_touch_beat = g_finger_for_beat || (g_press_partner && (g_gest_n || g_hold));
     {   // (debug) TWEWY_LOG_FINGER: the battle finger each frame it is set - down x,y / up, the held gesture and its frame
         static int lf = -1;
         if (lf < 0) lf = getenv("TWEWY_LOG_FINGER") != NULL;
@@ -1830,26 +1864,43 @@ static void gesture(const char *name, int n, const GPoint *pts) {
     LOG("[twewy] battle: %s (%.0f,%.0f -> %.0f,%.0f)\n", name, pts[0].x, pts[0].y, pts[n - 1].x, pts[n - 1].y);
 }
 // Once a game frame: the gesture's next finger position, else the stick's drag, else no finger.
-// Beat's turn (2026-12-07: "I summon Beat ... I play as him, but he can't move from the right side of the screen").
-// Beat's partner pin (PsychicsBeat) is a turn of his own: Neku stands frozen while Beat runs wherever a PUSH / DRAG touch
-// is (Func_Move: TouchCommand 5/6 -> MoveTargetPosition @0x1B8 = BattleTouch.ClipPos) and hits the foes he reaches
-// (FindEnemy), one use of his 8 each; the turn ends when they are spent (FrameOut). The move finger was led from NEKU -
-// frozen at the screen's edge - so Beat could never leave Neku's side. Now, while Beat's state (badge @0x30 ->
-// TaskBase.mStateFunc @0x28 -> StateFuncs.mActiveFunc @0x18 -> StateFuncBase.mName @0x20) is Move or Attack: the left
-// stick leads the finger from BEAT (PsychicsPartnerBase.ScreenPosition @0x90, battlefield units like a foe's @0xD4), and
-// any pin button or ZL sends him at the target (a finger on the foe 30 frames, up 10, again while held) - the presses
-// are his, nothing waits in line for Neku. TWEWY_BEAT_TURN=0: off.
+// Beat's turn (2026-12-07: "I summon Beat ... I play as him, but he can't move from the right side of the screen";
+// 2026-12-09, Konishi's fight: "when Beat is out I only seem to be controlling him while Neku stands still").
+// Beat's partner pin (PsychicsBeat) is a turn of his own - FrameIn, then Move / Attack / Extension1 / Extension2 until
+// his uses are spent (FrameOut) - and the game does not stop Neku during it: Neku walks and takes his pins as ever
+// (BattlePlayer has no partner-wait state). In Move, Beat runs to wherever a PUSH / DRAG touch is (Func_Move:
+// TouchCommand 5/6 -> MoveTargetPosition @0x1B8 = BattleTouch.ClipPos) and hits the foes he reaches (FindEnemy), a use
+// each. Func_Move takes ANY push / drag - one begun on Neku too (no GetIsTouchPlayer test, unlike his boot) - so with one
+// finger Neku's walk steered Beat as well, and the pad layer gave Beat the stick and every pin button for his whole turn:
+// in Konishi's fourth round, where nothing of his lands, that turn never ended and Neku stood still to the game over.
+// Now the two are split. tools/patches.py after_call in Func_Move (twewy_beat_touch) hides from Beat every touch the
+// battle layer didn't make for him, and each has his own controls:
+//   Neku - the left stick and the pin buttons, as in any battle;
+//   Beat - ZL sends him at the foe he can hit (not a PARTNERIGNORE one), again every half second while held; the right
+//          stick steers him (a finger led out from him).
+// One finger at a time: Beat's touch is short (down by the foe, wiggled until his MoveTargetPosition moves - a few
+// frames - then up) and Neku's walk resumes after it with a new touch on him. TWEWY_BEAT_TURN=0: no split (the game's own
+// way: every push / drag is Beat's too, the stick walks Neku).
 static const char *badge_class(uint64_t badge);
-static bool g_beat_live, g_beat_atk_held;
-static int g_beat_atk_t;  // (the attack finger's frame, 1..40; 0: none)
-static float g_beat_x, g_beat_y;
-static bool beat_turn_live(void) {
+static int g_beat_turn;         // (0 no turn, 1 his turn but not in Move, 2 in Move - beat_turn_state)
+static float g_beat_x, g_beat_y;  // (where he is, touch px)
+static float g_beat_mt[2];        // (his MoveTargetPosition, touch px)
+static bool g_beat_cmd_want, g_beat_cmd_held;  // (ZL: a command waiting for Move / a free finger; ZL held)
+static uint64_t g_beat_cmd_at;    // (when ZL asked - dropped after 3 s with him not free)
+static int g_beat_cmd_t, g_beat_cmd_gap;  // (the command touch's frame, 1..; frames to the next while ZL is held)
+static float g_beat_cmd_x, g_beat_cmd_y, g_beat_cmd_mt0[2];
+static bool g_beat_steer;         // (the right stick's finger is down)
+static float g_beat_steer_lead;
+static bool beat_split_off(void) {
     static int off = -1;
     if (off < 0) { const char *e = getenv("TWEWY_BEAT_TURN"); off = e && *e == '0'; }
+    return off;
+}
+static int beat_turn_state(void) {
     static char last[24];
     char name[24] = "";
-    bool live = false;
-    if (!off && g_partner_pin && g_bt.have && !strcmp(badge_class(g_deck[PARTNER_K].badge), "PsychicsBeat")) {
+    int st = 0;
+    if (!beat_split_off() && g_partner_pin && g_bt.have && !strcmp(badge_class(g_deck[PARTNER_K].badge), "PsychicsBeat")) {
         uint64_t ps = *(uint64_t *)(uintptr_t)(g_deck[PARTNER_K].badge + 0x30);
         uint64_t sf = ps >= GUEST_LO && ps < GUEST_HI ? *(uint64_t *)(uintptr_t)(ps + 0x28) : 0;
         uint64_t af = sf >= GUEST_LO && sf < GUEST_HI ? *(uint64_t *)(uintptr_t)(sf + 0x18) : 0;
@@ -1860,54 +1911,115 @@ static bool beat_turn_live(void) {
             for (int i = 0; i < n && i < (int)sizeof name - 1; i++) name[i] = u[i] < 128 ? (char)u[i] : '?', name[i + 1] = 0;
         }
         bool fin = ps >= GUEST_LO && ps < GUEST_HI && *(const uint8_t *)(uintptr_t)(ps + 0x20);  // (TaskBase.mIsFinish)
-        live = !fin && (!strcmp(name, "Move") || !strcmp(name, "Attack"));
-        if (live) {
-            const float *sp = (const float *)(uintptr_t)(ps + 0x90);
+        if (!fin && !strcmp(name, "Move")) st = 2;
+        else if (!fin && (!strcmp(name, "FrameIn") || !strcmp(name, "Attack") || !strncmp(name, "Extension", 9))) st = 1;
+        if (st) {
+            const float *sp = (const float *)(uintptr_t)(ps + 0x90);  // (PsychicsPartnerBase.ScreenPosition, battlefield units)
+            const float *mt = (const float *)(uintptr_t)(ps + 0x1B8);
             g_beat_x = (sp[0] - g_view_rc[0]) * g_view_k[0], g_beat_y = (sp[1] - g_view_rc[1]) * g_view_k[1];
+            g_beat_mt[0] = (mt[0] - g_view_rc[0]) * g_view_k[0], g_beat_mt[1] = (mt[1] - g_view_rc[1]) * g_view_k[1];
             static uint64_t lastlog;
             uint64_t f = renderer_present_count();
-            if (f - lastlog >= 60) {
+            if (st == 2 && f - lastlog >= 60) {
                 lastlog = f;
-                const float *mt = (const float *)(uintptr_t)(ps + 0x1B8);
-                LOG("[twewy] beat: at %.0f,%.0f - heading for %.0f,%.0f, %s, uses %.0f\n", g_beat_x, g_beat_y,
-                    (mt[0] - g_view_rc[0]) * g_view_k[0], (mt[1] - g_view_rc[1]) * g_view_k[1],
-                    g_beat_atk_t ? "attack finger" : g_finger_down ? "stick finger" : "no finger",
-                    *(float *)(uintptr_t)(g_deck[PARTNER_K].badge + 0xD4));
+                LOG("[twewy] beat: at %.0f,%.0f - heading for %.0f,%.0f, %s, uses %.0f; Neku at %.0f,%.0f\n", g_beat_x, g_beat_y,
+                    g_beat_mt[0], g_beat_mt[1], g_beat_cmd_t ? "his command touch" : g_beat_steer ? "right stick" : g_finger_down ? "Neku's touch" : "no touch",
+                    *(float *)(uintptr_t)(g_deck[PARTNER_K].badge + 0xD4), g_bt.nx, g_bt.ny);
             }
         }
     }
     if (strcmp(name, last)) {
-        LOG("[twewy] beat: state %s -> %s%s\n", last[0] ? last : "-", name[0] ? name : "-", live ? " (his turn: the stick and the pin buttons are his)" : "");
+        LOG("[twewy] beat: state %s -> %s%s\n", last[0] ? last : "-", name[0] ? name : "-",
+            st == 2 ? " (his turn: ZL sends him at the foe, the right stick steers him; the left stick and the pins stay Neku's)" : "");
         memcpy(last, name, sizeof last);
     }
-    if (!live) g_beat_atk_t = 0;
-    return live;
+    if (!st) g_beat_cmd_want = false, g_beat_cmd_t = 0, g_beat_steer = false;
+    return st;
 }
 static float beat_cx(float x) { return x < 16 ? 16 : x > 1264 ? 1264 : x; }
 static float beat_cy(float y) { return y < 16 ? 16 : y > 704 ? 704 : y; }
-static void beat_finger(int32_t lx, int32_t ly) {
-    if (g_beat_atk_t > 0) {  // (an attack: on the target 30 frames, up 10 - again while a button is held)
-        int t = g_beat_atk_t;
-        g_beat_atk_t = t >= 40 ? (g_beat_atk_held ? 1 : 0) : t + 1;
-        g_move_lead = -1;
-        if (t <= 30 && (g_bt.ptarget || g_bt.target)) {
-            float tx, ty;
-            if (g_bt.ptarget) aim_from(g_bt.px, g_bt.py - 40, g_bt.pbox ? g_bt.pb : NULL, &tx, &ty, true);
-            else aim_point(&tx, &ty, true);
-            finger(true, beat_cx(tx), beat_cy(ty));
-            return;
-        }
-        finger(false, 0, 0);
-        return;
+static void beat_touch(bool down, float x, float y) { g_finger_for_beat = true; finger(down, x, y); g_finger_for_beat = false; }
+static void aim_from(float x, float y, const float *box, float *ax, float *ay, bool clear);
+static void aim_point(float *ax, float *ay, bool clear);
+static bool in_neku(float x, float y, float m);
+// Beat's touches, once a frame on his turn (battle_finger_frame, after Neku's pin gestures, which come first): true when
+// the finger was his this frame (or lifted for him).
+static bool beat_finger_frame(void) {
+    uint64_t f = renderer_present_count();
+    if (g_beat_cmd_gap > 0) g_beat_cmd_gap--;
+    if (g_beat_cmd_held && !g_beat_cmd_want && !g_beat_cmd_t && !g_beat_cmd_gap) g_beat_cmd_want = true, g_beat_cmd_at = f;
+    if (g_beat_cmd_want && f - g_beat_cmd_at > 180) {
+        g_beat_cmd_want = false;
+        LOG("[twewy] beat: ZL - he was not free to take it in 3 s, dropped\n");
     }
-    float m = sqrtf((float)lx * lx + (float)ly * ly) / 32767.0f;
-    if (m > 0.25f) {  // (the stick: down on Beat, then drawn out ahead of him the way it points - he runs after it)
+    if (g_beat_cmd_want && !g_beat_cmd_t && g_beat_turn == 2) {  // (a command: at the foe he can hit)
+        float tx, ty;
+        if (g_bt.ptarget) aim_from(g_bt.px, g_bt.py - 40, g_bt.pbox ? g_bt.pb : NULL, &tx, &ty, true);
+        else if (g_bt.target) aim_point(&tx, &ty, true);
+        else {
+            g_beat_cmd_want = false, g_beat_cmd_gap = 30;
+            LOG("[twewy] beat: ZL - no foe he can hit on screen\n");
+            return false;
+        }
+        g_beat_cmd_want = false, g_beat_cmd_t = 1, g_beat_cmd_x = beat_cx(tx), g_beat_cmd_y = beat_cy(ty);
+        memcpy(g_beat_cmd_mt0, g_beat_mt, sizeof g_beat_cmd_mt0);
+        g_beat_steer = false;
+        LOG("[twewy] beat: command - at the foe %.0f,%.0f (he is at %.0f,%.0f, Neku at %.0f,%.0f)\n", g_beat_cmd_x, g_beat_cmd_y,
+            g_beat_x, g_beat_y, g_bt.nx, g_bt.ny);
+    }
+    if (g_beat_cmd_t > 0) {
+        if (g_finger_down && !g_touch_beat) { finger(false, 0, 0); g_move_lead = -1; return true; }  // (Neku's touch: lift first)
+        int t = g_beat_cmd_t++;
+        bool took = t > 2 && (fabsf(g_beat_mt[0] - g_beat_cmd_mt0[0]) > 2 || fabsf(g_beat_mt[1] - g_beat_cmd_mt0[1]) > 2);
+        if (took || t > 24 || g_beat_turn != 2) {
+            if (!took) LOG("[twewy] beat: command touch not taken in %d frames%s\n", t, g_beat_turn != 2 ? " (he left Move)" : "");
+            else LOG("[twewy] beat: command taken in %d frames - heading for %.0f,%.0f\n", t, g_beat_mt[0], g_beat_mt[1]);
+            g_beat_cmd_t = 0, g_beat_cmd_gap = 30;
+            beat_touch(false, 0, 0);
+            g_drag_rest = 1, g_move_lead = -1;  // (a frame up, then Neku's walk again - a new touch on him)
+            return true;
+        }
+        // (on the spot 2 frames, then back and forth 4 px a frame: a drag that never leaves it - HOLD_DRAGON's wiggle)
+        int w = t - 2;
+        float u = w <= 0 ? 0.5f : (w % 6) < 3 ? (w % 6) / 3.0f : (6 - w % 6) / 3.0f;
+        beat_touch(true, g_beat_cmd_x - 6 + 12 * u, g_beat_cmd_y);
+        return true;
+    }
+    float rx = g_stick_rx / 32767.0f, ry = -g_stick_ry / 32767.0f, m = sqrtf(rx * rx + ry * ry);
+    if (m > 0.25f && g_beat_turn == 2) {  // (the right stick: down by Beat - off Neku - then drawn out ahead of him; he runs after it)
+        if (g_finger_down && !g_touch_beat) { finger(false, 0, 0); g_move_lead = -1; return true; }
         if (m > 1) m = 1;
-        float dx = lx / 32767.0f / m, dy = -ly / 32767.0f / m, reach = 90 + 150 * m;
-        if (g_move_lead < 0) { g_move_lead = 0; finger(true, beat_cx(g_beat_x), beat_cy(g_beat_y)); return; }
-        g_move_lead = g_move_lead + 10 < reach ? g_move_lead + 10 : reach;
-        finger(true, beat_cx(g_beat_x + dx * g_move_lead), beat_cy(g_beat_y + dy * g_move_lead));
-    } else { g_move_lead = -1; finger(false, 0, 0); }
+        float dx = rx / m, dy = ry / m, reach = 90 + 150 * m;
+        if (!g_beat_steer) {
+            float sx = g_beat_x, sy = g_beat_y;
+            for (int i = 0; i < 8 && in_neku(sx, sy, 20); i++) sx += dx * 40, sy += dy * 40;  // (not on Neku: that would walk him)
+            g_beat_steer = true, g_beat_steer_lead = 0;
+            LOG("[twewy] beat: right stick - steering him (from %.0f,%.0f)\n", sx, sy);
+            beat_touch(true, beat_cx(sx), beat_cy(sy));
+            return true;
+        }
+        g_beat_steer_lead = g_beat_steer_lead + 10 < reach ? g_beat_steer_lead + 10 : reach;
+        beat_touch(true, beat_cx(g_beat_x + dx * g_beat_steer_lead), beat_cy(g_beat_y + dy * g_beat_steer_lead));
+        return true;
+    }
+    if (g_beat_steer) {  // (let go: up, then Neku's walk again)
+        g_beat_steer = false;
+        beat_touch(false, 0, 0);
+        g_drag_rest = 1, g_move_lead = -1;
+        return true;
+    }
+    return false;
+}
+// tools/patches.py after_call in PsychicsBeat.Func_Move, after its call of BattleTouch.get_TouchCommand (w0): Beat takes
+// only the touches the battle layer made for him (beat_finger_frame, and ZL's boot press) - a push / drag that is Neku's
+// walk or one of his pins' gestures reads as no command to him. Only while the battle layer drives the finger.
+TWEWY_HOOK void twewy_beat_touch(Cpu *c) {
+    uint32_t cmd = (uint32_t)c->x[0];
+    if (beat_split_off() || !g_gate_on || g_touch_beat || (cmd != 5 && cmd != 6)) return;
+    c->x[0] = 0;
+    static uint64_t lastlog;
+    uint64_t f = renderer_present_count();
+    if (f - lastlog >= 120) lastlog = f, LOG("[twewy] beat: a %s that is Neku's - not his to follow\n", cmd == 5 ? "press" : "drag");
 }
 static void battle_finger_frame(int32_t lx, int32_t ly) {
     if (g_hold) {
@@ -2028,7 +2140,7 @@ static void battle_finger_frame(int32_t lx, int32_t ly) {
         return;
     }
     if (g_drag_rest > 0) { g_drag_rest--; g_move_lead = -1; finger(false, 0, 0); return; }  // (the gesture's finger lifted)
-    if (g_beat_live) { beat_finger(lx, ly); return; }  // (Beat's turn: the finger is his - beat_turn_live)
+    if (g_beat_turn && beat_finger_frame()) return;  // (Beat's turn: his command touch / the right stick's)
     float m = sqrtf((float)lx * lx + (float)ly * ly) / 32767.0f;
     if (m > 0.25f && g_bt.have) {
         if (m > 1) m = 1;
@@ -3538,6 +3650,7 @@ static void pin_gesture(int k, uint64_t bit) {
     const DeckPin *d = &g_deck[k];
     if (!g_gest_again) g_gest_retry = 0, pin_press_begin(k);
     g_press_k = k, g_press_bit = bit, g_pr.bit = bit;  // (F7, 2026-12-06: the re-press uses this press's own bit)
+    g_press_partner = k == PARTNER_K;
     foes_at_press();
     gate_pin(d->badge, 45);
     // (the Psychokinesis pins move the battlefield's obstacles - their touch is on one, 0 of 65 at the foe, 2026-12-04)
@@ -3561,6 +3674,15 @@ static void pin_gesture(int k, uint64_t bit) {
     aim_point(&tx, &ty, !stroke);  // (on the foe; a tap's off Neku)
     if (k == PARTNER_K && g_bt.ptarget)  // (hers: one she can hit)
         aim_from(g_bt.px, g_bt.py - 40, g_bt.pbox ? g_bt.pb : NULL, &tx, &ty, !stroke);
+    if (k != PARTNER_K && !strcmp(badge_class(d->badge), "LimeSummoning")) {  // (the Rhyme pin: Rhyme lands where the tap
+        // is - on Konishi's glowing spot (battle_positions), kept off Neku within 90 px of it if he stands on it)
+        if (g_bt.rhyme) {
+            float sb[4] = {g_bt.rx - 90, g_bt.ry - 70, g_bt.rx + 90, g_bt.ry + 70};
+            aim_from(g_bt.rx, g_bt.ry, sb, &tx, &ty, true);
+            if (!g_gest_again) LOG("[twewy] battle: Rhyme pin - at Konishi's glowing spot %.0f,%.0f (tap %.0f,%.0f; Neku %.0f,%.0f)\n",
+                                   g_bt.rx, g_bt.ry, tx, ty, g_bt.nx, g_bt.ny);
+        } else if (!g_gest_again) LOG("[twewy] battle: Rhyme pin - Konishi's spot not found: at the target\n");
+    }
     g_gest_avoid = g != G_DASH && g != G_SLASH_NEKU && g != G_ICON && g != G_NONE && g != G_PUSH_NEKU && g != G_REPEAT_NEKU;
     float vx = tx - nx, vy = ty - ny, l = sqrtf(vx * vx + vy * vy);
     if (l < 1) vx = 1, vy = 0, l = 1;
@@ -3814,7 +3936,7 @@ static void deck_untracked_watch(int n) {
 // menu layer keeps out (it tapped a corner button instead, a Day 2 run 2026-11-30).
 // ---- Tin Pin Slammer (BeBadge_Scene_Game; 2026-12-05 audit). The match is the game's own on a gamepad: with no touch
 // (MGTouchControl idle) TSK_Badge.S_Pen reads the left stick (GetAnalogStickPos 0,0) - pushed, the pin is pulled back;
-// let go, it slashes - and Dive Bomber's crosshair follows the stick (S_MainSpecialMeteo, mIsJoyStickCtrl). Missing were
+// let go, it slashes - and the first special's crosshair follows the stick (S_MainSpecialMeteo, mIsJoyStickCtrl). Missing were
 // the specials (the words above: d-pad up / right / down, the arrows the game's own rules page shows) and quiet from the
 // menu layer, whose d-pad, stick and A drove a highlight over the match's UI. Also kept from the game while a match
 // runs: R (TSK_Badge.UpdateControllMode: held, the pin goes to the Joy-Con pointer - the gyro's), X and ZR (the
@@ -3851,7 +3973,7 @@ static void tinpin_special(Cpu *c, uint32_t bit, const char *name) {
     if (!badge || !*(uint8_t *)(uintptr_t)(badge + 0xED)) return;  // (an opponent's pin: its own AI)
     uint64_t f = renderer_present_count();
     if (!tinpin_live(f)) LOG("[twewy] tin pin: match live (stick: pull back and let go to slash; d-pad up / right / down: "
-                             "Dive Bomber / Sledgehammer / Stinger)\n");
+                             "specials 1 / 2 / 3)\n");
     g_tp_frame = f;
     if (atomic_fetch_and(&g_tp_pending, ~bit) & bit) {
         c->x[0] = 1;
@@ -3874,6 +3996,50 @@ TWEWY_HOOK void twewy_final_pin(Cpu *c) {
         g_fp_press = 0;
         LOG("[twewy] final boss: pin touched (pad)\n");
     }
+}
+
+// ---- The final boss's partner chances (Draco Cantus, BattleFieldDragon.TouchCheck): at three of its HP marks the camera
+// pans up to the captured partners and one of them glows; for a few seconds the game waits for that partner's touch,
+// anywhere on the screen - Shiki's a tap, Beat's a press held half a second, Joshua's a slash upward. Missed, the dragon
+// gets a tenth of its HP back. A gamepad makes none of them: while a chance waits, A / B / X / Y makes the glowing
+// partner's (tools/patches.py: after TouchCheck's calls of BattleTouch.get_TouchCommand and PsychicUtility.IsSlashDir).
+// g_ch_frame: the last frame it asked; g_ch_press: the press not used yet (twewy_filter_buttons); g_ch_held: still held.
+static volatile uint64_t g_ch_frame, g_ch_press;
+static volatile bool g_ch_held, g_ch_slash;
+static volatile int g_ch_who = -1;
+static bool chance_live(uint64_t f) { return g_ch_frame && f - g_ch_frame <= 5; }
+static bool chance_pressed(uint64_t f) { return g_ch_press && f - g_ch_press <= 60; }
+TWEWY_HOOK void twewy_chance_check(Cpu *c) {  // (wrap: BattleFieldDragon.TouchCheck - x0 = this, TargetPartnerID @0xC8)
+    static const char *const name[3] = {"Shiki's (a tap)", "Beat's (a press held half a second)", "Joshua's (a slash upward)"};
+    uint64_t f = renderer_present_count(), self = c->x[0];
+    int who = self >= GUEST_LO && self < GUEST_HI ? *(const int32_t *)(uintptr_t)(self + 0xC8) : -1;
+    if (!chance_live(f) || who != g_ch_who) {
+        g_ch_press = 0, g_ch_slash = false;
+        LOG("[twewy] final boss: %s chance - the camera is on the captured partners; A / B / X / Y takes it\n",
+            who >= 0 && who < 3 ? name[who] : "a partner's");
+    }
+    g_ch_frame = f, g_ch_who = who;
+}
+TWEWY_HOOK void twewy_chance_tap(Cpu *c) {  // (Shiki's: TouchCommand 2 - a tap)
+    if (!chance_pressed(renderer_present_count())) return;
+    c->x[0] = 2, g_ch_press = 0;
+    LOG("[twewy] final boss: Shiki's chance taken (pad: a tap)\n");
+}
+TWEWY_HOOK void twewy_chance_hold(Cpu *c) {  // (Beat's: TouchCommand 6 - a press - every frame for half a second)
+    static uint64_t said;
+    uint64_t f = renderer_present_count();
+    if (!g_ch_press || (f - g_ch_press > 45 && !g_ch_held)) return;
+    c->x[0] = 6;
+    if (said != g_ch_press) said = g_ch_press, LOG("[twewy] final boss: Beat's chance - the pad holds a press for him\n");
+}
+TWEWY_HOOK void twewy_chance_slash(Cpu *c) {  // (Joshua's: TouchCommand 4 - a slash ..)
+    g_ch_slash = chance_pressed(renderer_present_count());
+    if (g_ch_slash) c->x[0] = 4;
+}
+TWEWY_HOOK void twewy_chance_slash_dir(Cpu *c) {  // (.. upward: PsychicUtility.IsSlashDir(the slash, 1))
+    if (!g_ch_slash) return;
+    c->x[0] = 1, g_ch_slash = false, g_ch_press = 0;
+    LOG("[twewy] final boss: Joshua's chance taken (pad: a slash upward)\n");
 }
 
 // ---- Movies' SKIP (MovieSkip; 2026-12-05 audit): handheld, the SKIP button shows on a touch and skips on a touch on it.
@@ -3973,6 +4139,12 @@ TWEWY_HOOK uint64_t twewy_filter_buttons(uint64_t b) {
         b &= ~(BIT(2) | BIT(7) | BIT(9));
     } else if (atomic_load(&g_tp_pending)) atomic_store(&g_tp_pending, 0);
     if (g_fp_frame && f - g_fp_frame <= 5 && (pressed & (BIT(0) | BIT(1) | BIT(2) | BIT(3)))) g_fp_press = f;  // (twewy_final_pin)
+    if (chance_live(f)) {  // (the final boss's partner chance: A / B / X / Y are the glowing partner's - twewy_chance_*)
+        const uint64_t face = BIT(0) | BIT(1) | BIT(2) | BIT(3);
+        if (pressed & face) g_ch_press = f;
+        g_ch_held = (b & face) != 0;
+        b &= ~face, pressed &= ~face;
+    }
     // (Y: the mission mail - twewy_mail_button; with a talk bubble up Y talks to the partner instead, below)
     if (g_field_free && (pressed & BIT(3)) && !(g_talk_seen && f - g_talk_seen <= 3)) g_mail_press = f;
     // Minus held + L3: the F9 frame capture (data/build/f9_<frame>/: every render pass + the draws in the log) - for the
@@ -4466,20 +4638,17 @@ TWEWY_HOOK uint64_t twewy_filter_buttons(uint64_t b) {
     if (g_battle_live && g_bt.have) {
         if (g_hold) g_hold_btn = (b & g_hold_bit) != 0;  // (a held gesture lasts while its button does)
         if (g_pin_repeat >= 0) g_pin_repeat_held = (b & g_pin_repeat_bit) != 0;
-        g_beat_live = beat_turn_live();
-        if (g_beat_live) {  // (Beat's turn: any pin button or ZL sends him at the target; Neku can't take a pin now)
-            uint64_t pb[6];
-            pin_buttons(pb);
-            uint64_t atk = pb[0] | pb[1] | pb[2] | pb[3] | pb[4] | pb[5] | BIT(8);
-            if ((pressed & atk) && !g_beat_atk_t) {
-                g_beat_atk_t = 1;
-                LOG("[twewy] beat: attack - at %s %.0f,%.0f\n", g_bt.ptarget || g_bt.target ? "the foe" : "nothing (no foe on screen)",
-                    g_bt.ptarget ? g_bt.px : g_bt.tx, g_bt.ptarget ? g_bt.py : g_bt.ty);
+        g_beat_turn = beat_turn_state();
+        if (g_beat_turn) {  // (Beat's turn: ZL is his - a command at the foe, beat_finger_frame; the pin buttons and the
+                            // left stick stay Neku's)
+            if (pressed & BIT(8)) {
+                g_beat_cmd_want = true, g_beat_cmd_at = renderer_present_count();
+                if (g_beat_turn != 2) LOG("[twewy] beat: ZL - waits for him to finish his attack\n");
             }
-            g_beat_atk_held = (b & atk) != 0;
-            pressed &= ~atk, b &= ~atk;
-            g_pq_n = 0, g_partner_wait_until = 0;  // (nothing left in line for Neku from before his turn)
-        }
+            g_beat_cmd_held = (b & BIT(8)) != 0;
+            pressed &= ~BIT(8), b &= ~BIT(8);
+            g_partner_wait_until = 0;
+        } else g_beat_cmd_held = false;
         // One button per pin, left to right as the deck shows them (deck order = BadgeIndex; their icons' x rises
         // with it): the controller's X Y B A - by the LABELS on it, whatever its type (Xbox: left, top, right,
         // bottom) - then L1 and R1 (2026-12-02, as asked). The button makes that pin's own gesture at the

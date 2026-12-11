@@ -43,7 +43,7 @@ settings file and its log still carry the upstream name: `bros35`, `bros35game.s
 | Where | Controls |
 |---|---|
 | Everywhere | Left stick moves Neku. |
-| Battle | X, Y, B, A, L1, R1 = your pins from left to right (each button only its own pin; held = keeps using it). ZL = your partner's pin, R3 = sync special, ZR = next target. |
+| Battle | X, Y, B, A, L1, R1 = your pins from left to right (each button only its own pin; held = keeps using it). ZL = your partner's pin, R3 = sync special, ZR = next target. On Beat's turn Neku keeps the left stick and his pins; ZL sends Beat at a foe, the right stick steers him. |
 | Field | A talks / examines. Y = your partner when a bubble is up, otherwise the mission mail. X = scan: L/R or the d-pad pick a thought or Noise, A reads it or starts the battle (to chain more Noise into it, move the box onto another Noise and press A again). START = phone menu. |
 | Menus | The d-pad moves the yellow box, A selects, B backs out; the right stick scrolls lists. |
 | Pins | A picks a pin up, the d-pad carries it, A puts it down on a deck slot, or on the bin (top right) to sell it. |

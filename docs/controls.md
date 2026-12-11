@@ -33,6 +33,14 @@ tapped until you move it, so a single press never pulls in a neighbouring Noise 
 
 A pin of the other set (Final Remix's main / sub sets) is switched to first, then fires.
 
+**Beat as your partner.** Beat's pin (ZL) gives him a turn of his own: he runs where he is sent and hits the foes he
+reaches until his uses are spent. During his turn Neku keeps the left stick and his pins, and Beat has his own controls:
+
+| Input | Action |
+|---|---|
+| ZL | Send Beat at the nearest foe he can hit (held: again every half second). |
+| Right stick | Steer Beat. |
+
 ## Menus
 
 | Input | Action |
@@ -60,6 +68,8 @@ A pin of the other set (Final Remix's main / sub sets) is switched to first, the
 | Tin Pin Slammer | Left stick aims your pin, let go to launch; d-pad up / right / down = the three specials. |
 | Reaper coin board | d-pad moves the coin to an answer. |
 | Card games (partner fusion) | d-pad picks a card, A chooses it. |
+| Konishi's fight (Week 2, Day 7) | Keep Neku moving with the left stick while ZL sends Beat at her. When Neku holds Rhyme's pin, its button drops Rhyme on the glowing spot that marks Konishi; then send Beat at her. |
+| The final boss's partner chances | When the camera pans up to the captured partners and one of them glows, press A / B / X / Y: the pad makes that partner's touch (Shiki: a tap, Beat: a press held half a second, Joshua: a slash upward). A missed chance gives the dragon a tenth of its HP back. |
 | The final boss's pin | When the pin glows, A / B / X / Y touches it. |
 | Movies | Any button shows SKIP, B skips. |
 

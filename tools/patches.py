@@ -128,17 +128,33 @@ def after_call(addr, check, target, host):
 after_call(0x7000535378, '724346e78906a8bb', 0x70005354e4, 'twewy_pin_gate')  # BattleBadge.IsBoot: the call of IsValidBadge
 
 # Tin Pin Slammer's specials (2026-12-05 audit: stuck in Tin Pin, every touch-only spot checked): TSK_Badge.S_FuncMain
-# asks GetButtonDown("Meteor" / "Hammer" / "Needle") for Dive Bomber / Sledgehammer / Stinger - words only the Joy-Con
+# asks GetButtonDown("Meteor" / "Hammer" / "Needle") for its three specials - words only the Joy-Con
 # tables bind (Needle not even those), none in the handheld table the gamepad plays in. After each call the host answers
 # for the player's pin (x19 = the TSK_Badge, is_my @0xED) from the d-pad (runtime/hle/twewy.c twewy_tinpin_*).
 after_call(0x70007f56e4, '943aeba3baf693c9', 0x70007b96e0, 'twewy_tinpin_meteor')  # the call of AppInput.GetButtonDown("Meteor")
 after_call(0x70007f5708, 'c954753201422f4b', 0x70007b96e0, 'twewy_tinpin_hammer')  # the call of AppInput.GetButtonDown("Hammer")
 after_call(0x70007f572c, '3df1a608282f9724', 0x70007b96e0, 'twewy_tinpin_needle')  # the call of AppInput.GetButtonDown("Needle")
 
+# Beat's turn (runtime/hle/twewy.c beat_finger_frame): PsychicsBeat.Func_Move takes any push / drag as where he runs -
+# Neku's walk and his pins' gestures too. After its call of BattleTouch.get_TouchCommand the host hides the touches that
+# aren't Beat's (twewy_beat_touch: the command reads 0), so the left stick walks Neku while ZL / the right stick direct Beat.
+after_call(0x7000561020, '13cd569de5072655', 0x70003b2a8c, 'twewy_beat_touch')  # PsychicsBeat.Func_Move: the call of BattleTouch.get_TouchCommand
+
 # The final boss's pin (BOSS06: Boss06BadgeEffect.effect_main asks IsCheckTouchBadge each frame - a touch, or the Joy-Con
 # pointer's click, within 129 of the glowing pin): a gamepad makes neither. After the call the host says yes on a face
 # button press while it waits (runtime/hle/twewy.c twewy_final_pin).
 after_call(0x7000524880, '0708248a463eee06', 0x700052462c, 'twewy_final_pin')  # Boss06BadgeEffect.effect_main: the call of IsCheckTouchBadge
+
+# The final boss's partner chances (Draco Cantus: BattleFieldDragon.TouchCheck, each frame of a chance - at three of its
+# HP marks the camera pans up to the captured partners and one glows; it waits for that partner's touch anywhere on the
+# screen: Shiki's a tap (command 2), Beat's a press held half a second (6 / 5), Joshua's a slash (4) upward. Missed, the
+# dragon gets a tenth of its HP back). A gamepad makes none of them: after the calls the host makes the glowing partner's
+# from A / B / X / Y (runtime/hle/twewy.c twewy_chance_*).
+wrap_fn(0x7000240cdc, '7daab40efeacdb7c', 'twewy_chance_check')  # BattleFieldDragon.TouchCheck (x0 = this; TargetPartnerID @0xC8)
+after_call(0x7000240d40, '1b4f9d3dec9f915a', 0x70003b2a8c, 'twewy_chance_tap')  # Shiki's: the call of BattleTouch.get_TouchCommand
+after_call(0x7000240d58, 'e47f7472ac8832e8', 0x70003b2a8c, 'twewy_chance_hold')  # Beat's: the first call of get_TouchCommand
+after_call(0x7000240db4, '5ce37c5f0f13a901', 0x70003b2a8c, 'twewy_chance_slash')  # Joshua's: the call of get_TouchCommand
+after_call(0x7000240dd8, '8e55b1c9b937f911', 0x7000568140, 'twewy_chance_slash_dir')  # Joshua's: the call of PsychicUtility.IsSlashDir
 
 # Movies' SKIP (MovieSkip): handheld, a touch shows the SKIP button and a touch on it skips - nothing a pad makes. After its
 # get_IsHandheldMode calls the host answers no: the TV mode's way - any button shows SKIP (its glyph drawn), B skips.
